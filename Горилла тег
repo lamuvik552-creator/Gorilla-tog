@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Обезьяньи догонялки</title>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#111;touch-action:none}
+  canvas{display:block;width:100vw;height:100vh}
+  #hud{position:fixed;top:10px;left:50%;transform:translateX(-50%);
+       color:#fff;font:bold 22px sans-serif;text-shadow:0 0 6px #000;z-index:10;white-space:nowrap}
+  #start{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+         background:rgba(0,0,0,.75);color:#fff;font-size:20px;font-family:sans-serif;
+         text-align:center;z-index:20;padding:24px;line-height:1.5}
+</style>
+</head>
+<body>
+<div id="hud">Время: 0.0 с</div>
+<div id="start">
+  🐒 Обезьяньи догонялки<br><br>
+  Двигайтесь, как горилла: толкайтесь ладонями «от земли» —<br>
+  резкие махи руками вниз толкают вас в ту же сторону.<br>
+  Уворачивайтесь от преследователя и деревьев.<br><br>
+  <b>Нажмите, чтобы начать</b>
+</div>
+<canvas id="game"></canvas>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const hud = document.getElementById('hud');
+let W, H;
+function resize(){ W = canvas.width = innerWidth; H = canvas.height = innerHeight; }
+resize(); addEventListener('resize', resize);
+
+let running = false, t0 = 0, best = +(localStorage.getItem('gorilla_best') || 0);
+
+// Игрок-обезьянка
+const player = { x: 0, y: 0, vx: 0, vy: 0, r: 22 };
+// Преследователь
+const chaser = { x: 0, y: 0, vx: 0, vy: 0, r: 30, speed: 2.0 };
+let trees = [], particles = [];
+
+// Позиции рук (в пикселях экрана, уже зеркальные)
+const hands = {
+  L: { x: 0, y: 0, px: 0, py: 0, seen: false },
+  R: { x: 0, y: 0, px: 0, py: 0, seen: false }
+};
+
+function initWorld(){
+  player.x = W/2; player.y = H*0.7; player.vx = player.vy = 0;
+  chaser.x = W/2; chaser.y = 60; chaser.speed = 2.0;
+  trees = [];
+  for (let i = 0; i < 7; i++){
+    trees.push({
+      x: 60 + Math.random() * (W - 120),
+      y: 60 + Math.random() * (H*0.5),
+      r: 22 + Math.random() * 14
+    });
+  }
+}
+
+// ---------- Камера и трекинг рук ----------
+function initCamera(){
+  const video = document.createElement('video');
+  video.playsInline = true; video.muted = true;
+  const mp = new Hands({
+    locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`
+  });
+  mp.setOptions({
+    maxNumHands: 2,
+    modelComplexity: 0,
+    minDetectionConfidence: 0.6,
+    minTrackingConfidence: 0.5
+  });
+  mp.onResults(res => {
+    if (res.multiHandLandmarks){
+      for (let i = 0; i < res.multiHandLandmarks.length; i++){
+        const lm = res.multiHandLandmarks[i];
+        // запястье — точка 0
+        const wx = (1 - lm[0].x) * W;  // зеркалим x
+        const wy = lm[0].y * H;
+        // метка "Left"/"Right" из MediaPipe с точки зрения зеркала
+        const side = res.multiHandedness[i].label === 'Left' ? 'L' : 'R';
+        const h = hands[side];
+        h.px = h.x; h.py = h.y;
+        h.x = wx; h.y = wy;
+        h.seen = true;
+      }
+    }
+  });
+  const cam = new Camera(video, {
+    onFrame: async () => { await mp.send({image: video}); },
+    width: 640, height: 480
+  });
+  cam.start();
+}
+
+document.getElementById('start').onclick = () => {
+  document.getElementById('start').remove();
+  initWorld();
+  running = true;
+  t0 = performance.now();
+  initCamera();
+  requestAnimationFrame(loop);
+};
+
+// ---------- Отталкивание руками ----------
+function applyArmThrust(){
+  for (const key of ['L','R']){
+    const h = hands[key];
+    if (!h.seen) continue;
+    const dx = h.x - h.px, dy = h.y - h.py;
+    const dist = Math.hypot(dx, dy);
+    if (dist > 25){ // сработал только заметный мах
+      // импульс в направлении маха руки (усиленный)
+      player.vx += dx * 0.35;
+      player.vy += dy * 0.35;
+      // маленький "пшик" частиц под рукой
+      particles.push({ x: h.x, y: h.y, life: 1 });
+    }
+    h.seen = false; // ждём следующего кадра трекинга
+  }
+}
+
+function burst(x, y, color){
+  for (let i = 0; i < 8; i++){
+    particles.push({
+      x, y,
+      vx: (Math.random()-0.5) * 6,
+      vy: (Math.random()-0.5) * 6,
+      life: 1, color
+    });
+  }
+}
+
+function drawMonkey(x, y, r, bodyColor, angry){
+  // ушки
+  ctx.fillStyle = bodyColor;
+  ctx.beginPath(); ctx.arc(x - r*0.8, y - r*0.7, r*0.35, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + r*0.8, y - r*0.7, r*0.35, 0, Math.PI*2); ctx.fill();
+  // голова
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI*2); ctx.fill();
+  // морда
+  ctx.fillStyle = '#e8c39e';
+  ctx.beginPath(); ctx.ellipse(x, y + r*0.25, r*0.55, r*0.4, 0, 0, Math.PI*2); ctx.fill();
+  // глаза
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(x - r*0.3, y - r*0.15, r*0.18, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + r*0.3, y - r*0.15, r*0.18, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#222';
+  ctx.beginPath(); ctx.arc(x - r*0.3, y - r*0.15, r*0.08, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + r*0.3, y - r*0.15, r*0.08, 0, Math.PI*2); ctx.fill();
+  // брови (злые у преследователя)
+  if (angry){
+    ctx.strokeStyle = '#222'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(x - r*0.45, y - r*0.45); ctx.lineTo(x - r*0.15, y - r*0.3); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x + r*0.45, y - r*0.45); ctx.lineTo(x + r*0.15, y - r*0.3); ctx.stroke();
+  }
+}
+
+let last = 0;
+function loop(now){
+  if (!running) return;
+  requestAnimationFrame(loop);
+  const dt = Math.min(32, now - last) / 16.7; last = now;
+  const elapsed = (now - t0) / 1000;
+
+  applyArmThrust();
+
+  // физика игрока
+  player.vx *= 0.92; player.vy *= 0.92;
+  player.x += player.vx * dt;
+  player.y += player.vy * dt;
+  // границы арены
+  player.x = Math.max(player.r, Math.min(W - player.r, player.x));
+  player.y = Math.max(player.r, Math.min(H - player.r, player.y));
+
+  // преследователь ускоряется со временем
+  chaser.speed = 2.0 + elapsed * 0.03;
+  const cdx = player.x - chaser.x, cdy = player.y - chaser.y;
+  const cd = Math.hypot(cdx, cdy) || 1;
+  chaser.vx += (cdx/cd * chaser.speed - chaser.vx) * 0.06;
+  chaser.vy += (cdy/cd * chaser.speed - chaser.vy) * 0.06;
+  chaser.x += chaser.vx * dt;
+  chaser.y += chaser.vy * dt;
+
+  // столкновение с деревом — отбрасывает игрока
+  for (const tr of trees){
+    const dx = player.x - tr.x, dy = player.y - tr.y;
+    const d = Math.hypot(dx, dy);
+    if (d < tr.r + player.r){
+      const push = (tr.r + player.r - d) / d;
+      player.x += dx * push; player.y += dy * push;
+      burst(tr.x, tr.y, '#4caf50');
+    }
+  }
+
+  // поймали?
+  if (Math.hypot(player.x - chaser.x, player.y - chaser.y) < chaser.r + player.r - 6){
+    running = false;
+    const s = elapsed.toFixed(1);
+    if (elapsed > best){ best = elapsed; localStorage.setItem('gorilla_best', best); }
+    hud.textContent = `Поймали за ${s} с! Рекорд: ${best.toFixed(1)} с`;
+    setTimeout(() => location.reload(), 4000);
+    return;
+  }
+
+  // ---- отрисовка ----
+  ctx.fillStyle = '#22301f';        // «джунгли»
+  ctx.fillRect(0, 0, W, H);
+
+  // деревья
+  for (const tr of trees){
+    ctx.fillStyle = '#4e7a3a';
+    ctx.beginPath(); ctx.arc(tr.x, tr.y, tr.r, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#6b4a2f';
+    ctx.beginPath(); ctx.arc(tr.x, tr.y, tr.r*0.3, 0, Math.PI*2); ctx.fill();
+  }
+
+  // частицы
+  for (let i = particles.length - 1; i >= 0; i--){
+    const p = particles[i];
+    p.x += (p.vx || 0); p.y += (p.vy || 0); p.life -= 0.05;
+    if (p.life <= 0){ particles.splice(i, 1); continue; }
+    ctx.globalAlpha = p.life;
+    ctx.fillStyle = p.color || '#ffe082';
+    ctx.beginPath(); ctx.arc(p.x, p.y, 4, 0, Math.PI*2); ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  drawMonkey(chaser.x, chaser.y, chaser.r, '#7a4a2b', true);   // преследователь
+  drawMonkey(player.x, player.y, player.r, '#a5d6a7', false);  // вы
+
+  // индикаторы рук
+  ctx.strokeStyle = 'rgba(0,255,150,.9)'; ctx.lineWidth = 3;
+  for (const key of ['L','R']){
+    const h = hands[key];
+    if (h.seen || h.x) {
+      ctx.beginPath(); ctx.arc(h.x, h.y, 16, 0, Math.PI*2); ctx.stroke();
+    }
+  }
+
+  hud.textContent = `Время: ${elapsed.toFixed(1)} с | Рекорд: ${best.toFixed(1)} с`;
+}
+</script>
+</body>
+</html>
